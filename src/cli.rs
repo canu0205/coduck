@@ -63,9 +63,7 @@ pub async fn execute(args: Args) -> Result<()> {
         let thread = result?;
         cleared?;
         if let Some(thread) = thread {
-            println!(
-                "To continue this session with Coduck, run:\n  coduck run {name} --resume {thread}"
-            );
+            println!("coduck run {name} --resume {thread}");
         }
         return Ok(());
     }
