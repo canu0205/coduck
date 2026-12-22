@@ -23,7 +23,7 @@ pub struct Terminal {
 impl Terminal {
     pub async fn spawn(mut command: Command, guard: &RuntimeGuard) -> Result<Self> {
         if unsafe { libc::isatty(libc::STDIN_FILENO) } != 1 {
-            bail!("coduck run requires an interactive terminal");
+            bail!("coduck requires an interactive terminal");
         }
         let tty = OpenOptions::new()
             .read(true)

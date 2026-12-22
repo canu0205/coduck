@@ -23,15 +23,31 @@ use tokio::{
 #[command(version, about = "Run Codex with a named ChatGPT account")]
 pub struct Args {
     #[command(subcommand)]
-    command: Action,
+    command: Option<Action>,
+    /// use a saved Coduck account (defaults to your usual Codex login).
+    #[arg(short, long, global = true)]
+    profile: Option<String>,
+    /// optional prompt for a new session.
+    prompt: Option<String>,
 }
 #[derive(Subcommand)]
 enum Action {
+    /// resume by id or name, or open the Codex session picker.
+    Resume {
+        #[arg(value_name = "SESSION_ID", conflicts_with = "last")]
+        session: Option<String>,
+        /// resume the most recent session.
+        #[arg(long)]
+        last: bool,
+        /// include sessions from other directories.
+        #[arg(long)]
+        all: bool,
+    },
     /// save a ChatGPT account in this profile's keyring entry.
     Login { name: String },
     /// show cached profile identities without contacting Codex.
     List,
-    /// run the official Codex terminal using this profile.
+    #[command(hide = true)]
     Run {
         name: String,
         #[arg(long)]
@@ -41,33 +57,98 @@ enum Action {
     Logout { name: String },
 }
 
-pub async fn execute(args: Args) -> Result<()> {
-    let store = ProfileStore::from_env()?;
-    let (name, create) = match &args.command {
-        Action::List => {
-            print!("{}", list_profiles(&store)?);
-            return Ok(());
+#[derive(Debug, PartialEq)]
+enum Operation<'a> {
+    Launch {
+        profile: Option<&'a str>,
+        argv: Vec<&'a str>,
+    },
+    Login(&'a str),
+    Logout(&'a str),
+    List,
+}
+
+impl Args {
+    fn operation(&self) -> Result<Operation<'_>> {
+        if self.prompt.is_some() && self.command.is_some() {
+            bail!("a launch prompt cannot be combined with a subcommand");
         }
-        Action::Login { name } => (name, true),
-        Action::Run { name, .. } | Action::Logout { name } => (name, false),
-    };
+        let mut profile = self.profile.as_deref();
+        let mut argv = Vec::new();
+        let positional = match &self.command {
+            None => &self.prompt,
+            Some(Action::Resume { session, last, all }) => {
+                argv.push("resume");
+                if *last {
+                    argv.push("--last");
+                }
+                if *all {
+                    argv.push("--all");
+                }
+                session
+            }
+            _ if profile.is_some() => bail!("--profile is only valid for launch and resume"),
+            Some(Action::Run { name, resume }) => {
+                profile = Some(name);
+                if resume.is_some() {
+                    argv.push("resume");
+                }
+                resume
+            }
+            Some(Action::Login { name }) => return Ok(Operation::Login(name)),
+            Some(Action::Logout { name }) => return Ok(Operation::Logout(name)),
+            Some(Action::List) => return Ok(Operation::List),
+        };
+        if let Some(value) = positional {
+            argv.extend(["--", value.as_str()]);
+        }
+        Ok(Operation::Launch { profile, argv })
+    }
+}
+
+pub async fn execute(args: Args) -> Result<()> {
+    let operation = args.operation()?;
+    if let Operation::Launch {
+        profile: None,
+        argv,
+    } = &operation
+    {
+        use std::os::unix::process::CommandExt;
+        let error = std::process::Command::new(Codex::executable()?)
+            .args(argv)
+            .exec();
+        return Err(error.into());
+    }
+    let store = ProfileStore::from_env()?;
+    if operation == Operation::List {
+        print!("{}", list_profiles(&store)?);
+        return Ok(());
+    }
     let mut signals = Signals::new()?;
     let codex = tokio::select! {
         result = Codex::resolve() => result?,
         _ = signals.recv() => bail!("interrupted"),
     };
-    if let Action::Run { resume, .. } = &args.command {
-        let session = wait_for_profile_lock(|| store.session(name)).await?;
-        let result = run(&codex, &session, resume.as_deref(), &mut signals).await;
-        let cleared = clear_runtime(session.runtime()).await;
-        let thread = result?;
-        cleared?;
-        if let Some(thread) = thread {
-            println!("coduck run {name} --resume {thread}");
+    let (name, logging_in) = match operation {
+        Operation::Login(name) => (name, true),
+        Operation::Logout(name) => (name, false),
+        Operation::Launch {
+            profile: Some(name),
+            argv,
+        } => {
+            let session = wait_for_profile_lock(|| store.session(name)).await?;
+            let result = run(&codex, &session, &argv, &mut signals).await;
+            let cleared = clear_runtime(session.runtime()).await;
+            let thread = result?;
+            cleared?;
+            if let Some(thread) = thread {
+                println!("coduck resume -p {name} {thread}");
+            }
+            return Ok(());
         }
-        return Ok(());
-    }
-    let guard = wait_for_profile_lock(|| store.lock(name, create)).await?;
+        _ => unreachable!(),
+    };
+    let guard = wait_for_profile_lock(|| store.lock(name, logging_in)).await?;
     let mut helper = match spawn_rpc(codex.helper(guard.home()), guard.runtime()).await {
         Ok(helper) => helper,
         Err(error) => {
@@ -80,17 +161,15 @@ pub async fn execute(args: Args) -> Result<()> {
             result = auth::initialize(&mut helper) => result?,
             _ = signals.recv() => bail!("interrupted"),
         }
-        match &args.command {
-            Action::Login {..} => login(&codex, &mut helper, &guard, &mut signals).await,
-            Action::Logout {..} => {
-                tokio::select! {
-                    result = logout(&mut helper, &guard) => result?,
-                    _ = signals.recv() => bail!("interrupted; retry logout to confirm local credential removal"),
-                }
-                println!("Removed local login for {name}.");
-                Ok(())
+        if logging_in {
+            login(&codex, &mut helper, &guard, &mut signals).await
+        } else {
+            tokio::select! {
+                result = logout(&mut helper, &guard) => result?,
+                _ = signals.recv() => bail!("interrupted; retry logout to confirm local credential removal"),
             }
-            Action::Run {..} | Action::List => unreachable!(),
+            println!("Removed local login for {name}.");
+            Ok(())
         }
     }.await;
     let stopped = helper.shutdown().await;
@@ -327,7 +406,7 @@ impl ManagedAuth {
 async fn run(
     codex: &Codex,
     guard: &SessionGuard,
-    resume: Option<&str>,
+    argv: &[&str],
     signals: &mut Signals,
 ) -> Result<Option<String>> {
     let mut auth = ManagedAuth::open(codex, guard, false).await?;
@@ -344,8 +423,7 @@ async fn run(
     let socket = directory.path().join("ui.sock");
     let listener = UnixListener::bind(&socket)?;
     async {
-        let mut terminal =
-            Terminal::spawn(codex.terminal(&socket, resume), guard.runtime()).await?;
+        let mut terminal = Terminal::spawn(codex.terminal(&socket, argv), guard.runtime()).await?;
         let result = run_terminal(listener, &mut terminal, codex, guard, token, signals).await;
         let stopped = if result.is_ok() {
             terminal.shutdown().await
@@ -778,18 +856,60 @@ mod tests {
         );
     }
     #[test]
-    fn command_line_requires_explicit_profile_and_resume_id() {
-        assert!(Args::try_parse_from(["coduck", "run"]).is_err());
-        assert!(Args::try_parse_from(["coduck", "run", "personal", "--resume"]).is_err());
-        assert!(matches!(
-            Args::try_parse_from(["coduck", "run", "personal", "--resume", "thread-id"])
-                .unwrap()
-                .command,
-            Action::Run {
-                resume: Some(_),
-                ..
+    fn launch_and_resume_select_the_account_and_forward_only_codex_arguments() {
+        for (args, profile, expected) in [
+            (vec![], None, vec![]),
+            (vec!["-p", "work"], Some("work"), vec![]),
+            (
+                vec!["--profile", "work", "hello"],
+                Some("work"),
+                vec!["--", "hello"],
+            ),
+            (vec!["resume"], None, vec!["resume"]),
+            (vec!["resume", "-p", "work"], Some("work"), vec!["resume"]),
+            (
+                vec!["-p", "work", "resume", "--last", "--all"],
+                Some("work"),
+                vec!["resume", "--last", "--all"],
+            ),
+            (
+                vec!["resume", "--profile", "edu", "my thread"],
+                Some("edu"),
+                vec!["resume", "--", "my thread"],
+            ),
+            (vec!["run", "work"], Some("work"), vec![]),
+            (
+                vec!["run", "work", "--resume", "id"],
+                Some("work"),
+                vec!["resume", "--", "id"],
+            ),
+        ] {
+            let parsed = Args::try_parse_from(std::iter::once("coduck").chain(args)).unwrap();
+            assert_eq!(
+                parsed.operation().unwrap(),
+                Operation::Launch {
+                    profile,
+                    argv: expected
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_ambiguous_or_missing_arguments() {
+        for args in [
+            vec!["run"],
+            vec!["run", "personal", "--resume"],
+            vec!["-p"],
+            vec!["resume", "--last", "thread"],
+            vec!["-p", "work", "run", "edu"],
+            vec!["login", "work", "-p", "edu"],
+            vec!["-p", "work", "logout", "edu"],
+        ] {
+            if let Ok(parsed) = Args::try_parse_from(std::iter::once("coduck").chain(args)) {
+                assert!(parsed.operation().is_err());
             }
-        ));
+        }
     }
     #[tokio::test]
     async fn helper_identity_is_verified_before_cached_identity_changes() {
