@@ -64,17 +64,19 @@ coduck logout personal
 
 - without `-p`, launch and resume use your usual Codex login. `-p` selects a
   saved Coduck account. the desktop login stays unchanged.
-- `coduck resume -p work` opens the Codex picker for work. use `--all` to
-  include other directories. Codex can filter sessions by account.
+- `coduck resume -p work` opens the native picker with local sessions from
+  all accounts. use `--all` to include other directories. the picker does
+  not label the original account.
+- choosing a session keeps its original ID. your next prompt can send its
+  history to the selected account. choose a profile allowed to use that data.
+- `coduck resume` without a profile and automatic `--last` selection keep
+  the usual Codex account filter.
 - existing `coduck run work` and `coduck run work --resume SESSION_ID` commands still work.
 - each name saves a separate login. run the same profile in multiple terminal
   panes, tabs, or windows. closing a session keeps you signed in.
 
 - `coduck logout personal` signs out only that profile. close its other running
   sessions first; login/logout cannot change credentials used by another session.
-
-- local history is shared. resuming with another account sends that conversation's
-  context using the selected account.
 
 - early macos prototype. other codex versions, named codex configuration profiles,
   and ctrl-z suspension are not supported yet.
