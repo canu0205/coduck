@@ -424,7 +424,18 @@ async fn run(
     let listener = UnixListener::bind(&socket)?;
     async {
         let mut terminal = Terminal::spawn(codex.terminal(&socket, argv), guard.runtime()).await?;
-        let result = run_terminal(listener, &mut terminal, codex, guard, token, signals).await;
+        // keep automatic --last selection scoped to the signed-in account.
+        let shared_picker = matches!(argv, ["resume"] | ["resume", "--all"]);
+        let result = run_terminal(
+            listener,
+            &mut terminal,
+            codex,
+            guard,
+            token,
+            signals,
+            shared_picker,
+        )
+        .await;
         let stopped = if result.is_ok() {
             terminal.shutdown().await
         } else {
@@ -443,6 +454,7 @@ async fn run_terminal(
     guard: &SessionGuard,
     token: Token,
     signals: &mut Signals,
+    shared_picker: bool,
 ) -> Result<Option<String>> {
     let (sender, receiver) = mpsc::channel(8);
     let (stop, stopped) = watch::channel(false);
@@ -454,6 +466,7 @@ async fn run_terminal(
         sender,
         stopped.clone(),
         session,
+        shared_picker,
     );
     let authentication = serve_auth(codex, guard, token, receiver, stopped);
     tokio::pin!(connections, authentication);
@@ -498,6 +511,7 @@ async fn serve_connections(
     auth: mpsc::Sender<AuthRequest>,
     mut stopped: watch::Receiver<bool>,
     session: watch::Sender<Option<String>>,
+    shared_picker: bool,
 ) -> Result<()> {
     let mut clients = JoinSet::new();
     let (cancel, cancelled) = watch::channel(false);
@@ -522,7 +536,7 @@ async fn serve_connections(
                     let result = tokio::select! {
                         result = async {
                             let login = bridge::login_params(&auth).await?;
-                            bridge::run(stream, &mut coding, login, auth, session).await
+                            bridge::run(stream, &mut coding, login, auth, session, shared_picker).await
                         } => result,
                         _ = cancelled.changed() => Ok(bridge::Exit::Disconnected),
                     };
@@ -730,7 +744,7 @@ mod tests {
                     cat >/dev/null
                 "#]);
                 command
-            }, guard.runtime(), auth, stopped, watch::channel(None).0).await;
+            }, guard.runtime(), auth, stopped, watch::channel(None).0, false).await;
             clear_runtime(guard.runtime()).await.unwrap();
             result
         });

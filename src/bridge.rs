@@ -50,6 +50,7 @@ pub async fn run(
     initial_login: Value,
     auth: mpsc::Sender<AuthRequest>,
     session: watch::Sender<Option<String>>,
+    shared_picker: bool,
 ) -> Result<Exit> {
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_FRAME))
@@ -104,6 +105,9 @@ pub async fn run(
                             write_ui(&mut socket, rpc_error(id, "authentication is managed by coduck; use coduck login NAME")).await?;
                         }
                         continue;
+                    }
+                    if shared_picker && method == "thread/list" && frame["params"]["currentAccountOnly"] == true {
+                        frame["params"]["currentAccountOnly"] = json!(false);
                     }
                     if changes_auth_routing(&method, &frame["params"]) {
                         if frame.get("id").is_some() {
@@ -486,6 +490,7 @@ mod tests {
 
     async fn start(
         login_succeeds: bool,
+        shared_picker: bool,
     ) -> (
         Ui,
         Peer,
@@ -501,7 +506,7 @@ mod tests {
         let (session, last_session) = watch::channel(None);
         let bridge = tokio::spawn(async move {
             let mut coding = Rpc::test_connection(coding_stream);
-            run(bridge_stream, &mut coding, json!({"type":"chatgptAuthTokens","accessToken":"private-token","chatgptAccountId":"account"}), auth_tx, session).await
+            run(bridge_stream, &mut coding, json!({"type":"chatgptAuthTokens","accessToken":"private-token","chatgptAccountId":"account"}), auth_tx, session, shared_picker).await
         });
         let startup = tokio::spawn(async move {
             let initialize = receive(&mut peer).await;
@@ -557,6 +562,26 @@ mod tests {
         (ui, startup.await.unwrap(), auth_rx, bridge, last_session)
     }
 
+    #[tokio::test]
+    async fn shared_picker_only_changes_the_account_filter() {
+        for shared in [false, true] {
+            let (mut ui, mut peer, _auth, bridge, _session) = start(true, shared).await;
+            let mut params = json!({"currentAccountOnly":true,"searchTerm":"rust","cursor":"next","cwd":"/tmp","archived":false});
+            ui_send(
+                &mut ui,
+                json!({"id":2,"method":"thread/list","params":params}),
+            )
+            .await;
+            let request = receive(&mut peer).await;
+            params["currentAccountOnly"] = json!(!shared);
+            assert_eq!(request["params"], params);
+            send(&mut peer, json!({"id":request["id"],"result":{"data":[]}})).await;
+            assert_eq!(ui_receive(&mut ui).await["id"], 2);
+            ui.close(None).await.unwrap();
+            assert_eq!(bridge.await.unwrap().unwrap(), Exit::Disconnected);
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn host_refresh_times_out_before_upstream_deadline() {
         let (auth, _requests) = mpsc::channel(1);
@@ -609,7 +634,7 @@ mod tests {
 
     #[tokio::test]
     async fn continuation_tracks_only_successful_ui_thread_selections() {
-        let (mut ui, mut peer, _auth, bridge, session) = start(true).await;
+        let (mut ui, mut peer, _auth, bridge, session) = start(true, false).await;
         for method in ["thread/start", "thread/resume", "thread/fork"] {
             ui_send(
                 &mut ui,
@@ -662,7 +687,7 @@ mod tests {
 
     #[tokio::test]
     async fn ordinary_requests_can_run_longer_than_five_minutes() {
-        let (mut ui, mut peer, _auth, bridge, _session) = start(true).await;
+        let (mut ui, mut peer, _auth, bridge, _session) = start(true, false).await;
         ui_send(
             &mut ui,
             json!({"id":2,"method":"command/exec","params":{"disableTimeout":true}}),
@@ -689,7 +714,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_resume_target_returns_an_error_without_ending_the_session() {
-        let (mut ui, mut peer, _auth, bridge, _session) = start(true).await;
+        let (mut ui, mut peer, _auth, bridge, _session) = start(true, false).await;
         ui_send(
             &mut ui,
             json!({"id":2,"method":"thread/resume","params":{"threadId":"deleted"}}),
@@ -734,7 +759,7 @@ mod tests {
             ("thread/fork", "openai"),
             ("thread/resume", "other"),
         ] {
-            let (mut ui, mut peer, _auth, bridge, _session) = start(true).await;
+            let (mut ui, mut peer, _auth, bridge, _session) = start(true, false).await;
             ui_send(
                 &mut ui,
                 json!({"id":2,"method":method,"params":{"threadId":"saved-thread"}}),
@@ -769,7 +794,7 @@ mod tests {
 
     #[tokio::test]
     async fn routes_out_of_order_ids_and_server_requests_after_authentication() {
-        let (mut ui, mut peer, _auth, bridge, _session) = start(true).await;
+        let (mut ui, mut peer, _auth, bridge, _session) = start(true, false).await;
         ui_send(&mut ui, json!({"id":1,"method":"first","params":{}})).await;
         ui_send(&mut ui, json!({"id":"1","method":"second","params":{}})).await;
         let first = receive(&mut peer).await;
@@ -799,7 +824,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolved_server_requests_keep_ui_ids_and_tolerate_late_answers() {
-        let (mut ui, mut peer, _auth, bridge, _session) = start(true).await;
+        let (mut ui, mut peer, _auth, bridge, _session) = start(true, false).await;
         send(&mut peer, json!({"id":41,"method":"approve","params":{}})).await;
         let approval = ui_receive(&mut ui).await;
         send(&mut peer, json!({"method":"serverRequest/resolved","params":{"threadId":"thread","requestId":41}})).await;
@@ -827,7 +852,7 @@ mod tests {
 
     #[tokio::test]
     async fn private_config_read_services_token_refresh_and_preserves_other_events() {
-        let (mut ui, mut peer, mut auth, bridge, _session) = start(true).await;
+        let (mut ui, mut peer, mut auth, bridge, _session) = start(true, false).await;
         ui_send(
             &mut ui,
             json!({"id":2,"method":"thread/start","params":{"cwd":"/tmp"}}),
@@ -860,7 +885,7 @@ mod tests {
 
     #[tokio::test]
     async fn validates_effective_config_before_starting_thread_in_another_directory() {
-        let (mut ui, mut peer, _auth, bridge, _session) = start(true).await;
+        let (mut ui, mut peer, _auth, bridge, _session) = start(true, false).await;
         ui_send(
             &mut ui,
             json!({"id":2,"method":"thread/start","params":{"cwd":"/tmp"}}),
@@ -885,7 +910,7 @@ mod tests {
 
     #[tokio::test]
     async fn refresh_and_logout_stay_with_host_and_token_methods_are_denied() {
-        let (mut ui, mut peer, mut auth, bridge, _session) = start(true).await;
+        let (mut ui, mut peer, mut auth, bridge, _session) = start(true, false).await;
         send(&mut peer, json!({"id":4,"method":"account/chatgptAuthTokens/refresh","params":{"reason":"unauthorized"}})).await;
         let AuthRequest::Refresh { params, reply } = auth.recv().await.unwrap() else {
             panic!("expected refresh");
@@ -946,7 +971,7 @@ mod tests {
 
     #[tokio::test]
     async fn auth_failure_never_releases_initialize_or_private_error() {
-        let (_ui, _peer, _auth, bridge, _session) = start(false).await;
+        let (_ui, _peer, _auth, bridge, _session) = start(false, false).await;
         let error = bridge.await.unwrap().unwrap_err().to_string();
         assert!(!error.contains("private-token"));
     }
