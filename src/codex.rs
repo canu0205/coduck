@@ -15,12 +15,15 @@ pub struct Codex {
     home: PathBuf,
 }
 impl Codex {
-    pub async fn resolve() -> Result<Self> {
-        let executable = match env::var_os("CODUCK_CODEX") {
-            Some(path) if !path.is_empty() => find_executable(Path::new(&path))?,
+    pub fn executable() -> Result<PathBuf> {
+        match env::var_os("CODUCK_CODEX") {
+            Some(path) if !path.is_empty() => find_executable(Path::new(&path)),
             Some(_) => bail!("CODUCK_CODEX must not be empty"),
-            None => find_executable(Path::new("codex"))?,
-        };
+            None => find_executable(Path::new("codex")),
+        }
+    }
+    pub async fn resolve() -> Result<Self> {
+        let executable = Self::executable()?;
         let cwd = env::current_dir()?;
         let home = match env::var_os("CODEX_HOME") {
             Some(value) if !value.is_empty() => cwd.join(value),
@@ -85,14 +88,12 @@ impl Codex {
         ]);
         command
     }
-    pub fn terminal(&self, socket: &Path, resume: Option<&str>) -> Command {
+    pub fn terminal(&self, socket: &Path, argv: &[&str]) -> Command {
         let mut command = self.command(&self.home, &self.cwd);
         command
             .args(["-c", "cli_auth_credentials_store=\"ephemeral\"", "--remote"])
             .arg(format!("unix://{}", socket.display()));
-        if let Some(session) = resume {
-            command.args(["resume", "--", session]);
-        }
+        command.args(argv);
         command
     }
 }
@@ -200,7 +201,10 @@ mod tests {
                 "ephemeral",
             ),
             (
-                codex.terminal(Path::new("/private/bridge.sock"), Some("session")),
+                codex.terminal(
+                    Path::new("/private/bridge.sock"),
+                    &["resume", "--", "session"],
+                ),
                 "/shared/codex",
                 "/work/project",
                 "ephemeral",
